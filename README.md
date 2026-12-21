@@ -2,28 +2,31 @@
 
 ARC is an enterprise intelligence workspace for organizing source material and asking questions with inspectable evidence. Its first vertical slice includes workspace authentication, scoped knowledge collections, PDF/TXT/Markdown upload and extraction, lexical passage retrieval, source inspection, and usage recording.
 
-> **Current status:** early development MVP. The UI and API work locally with a clearly labeled development retrieval mode. It provides chunked ingestion through an ARQ worker and optional Gemini answers; production authentication and vector search are still pending. See [known limitations](#known-limitations).
+> **Current status:** early development MVP. The UI and API work locally with a clearly labeled development retrieval mode, chunked ingestion through an ARQ worker, optional provider answers, PostgreSQL full-text retrieval, and opt-in Gemini embeddings with pgvector. See [known limitations](#known-limitations).
 
 ## Implemented
 
 - Email/password registration and login with Argon2 password hashing and signed bearer tokens.
 - One owner workspace created at registration; current API queries scope data by the authenticated workspace.
 - Knowledge-base create/list, upload validation, text extraction for PDF/TXT/Markdown, and document status.
-- Development retrieval over extracted document passages, grounded excerpt response, citations, and source inspection.\n- Optional Gemini grounded answer generation when `GEMINI_API_KEY` is set in local `.env`.
+- Development retrieval over extracted document passages, grounded excerpt response, citations, and source inspection.
+- Optional Gemini, Anthropic, or OpenAI-compatible answer generation through configured environment keys.
+- PostgreSQL full-text retrieval and opt-in Gemini embeddings with pgvector ranking.
+- Alembic migrations, including a PostgreSQL HNSW index for vector search.
 - Workspace usage records, dashboard counters, provider-independent UI framing, and live/readiness endpoints.
 - Next.js responsive workspace interface with Overview, Knowledge, AI Chat, and Usage screens.
 - Docker Compose configuration for PostgreSQL 16 with pgvector, Redis, LocalStack S3, backend, and frontend.
 
 ## Planned or partial
 
-Anthropic/OpenAI-compatible adapters, embeddings and pgvector/FTS hybrid retrieval, refresh-token cookies, workspace membership and role management, PostgreSQL RLS, Alembic migrations, encrypted provider credentials, Redis rate limits, prompt versioning, evaluations, LangGraph agents, MCP, and extended observability are not implemented. Redis powers the ARQ ingestion queue. MinIO is provisioned but not yet used; extracted text and chunks remain in PostgreSQL.
+Secure refresh-token cookies, workspace membership and role management, PostgreSQL RLS, encrypted provider credentials, Redis rate limits, prompt versioning, evaluations, LangGraph agents, MCP, and extended observability are not implemented. Redis powers the ARQ ingestion queue. LocalStack S3 is provisioned but not yet used; extracted text and chunks remain in PostgreSQL. Alembic migrations run on API startup.
 
 ## Architecture
 
 ```text
 frontend (Next.js, :3000) ──REST──> backend (FastAPI, :8000) ──> PostgreSQL/pgvector (:5432)
                                                               ├──> Redis (:6380 host / 6379 container)
-                                                              └──> MinIO (:9000 API / :9001 console)
+                                                              └──> LocalStack S3 (:4566)
 ```
 
 The current code is a modular monolith foundation. See [architecture](docs/architecture/overview.md), [RAG](docs/rag/pipeline.md), [security](docs/security/threat-model.md), and [deployment](docs/deployment/local.md).
@@ -68,7 +71,7 @@ npm install
 npm run dev
 ```
 
-The local API defaults to SQLite for a lightweight development run. Compose configures PostgreSQL. The current schema is created at API startup; Alembic migrations have not been added yet.
+The local API defaults to SQLite for a lightweight development run. Compose configures PostgreSQL. Alembic migrations run at API startup; inspect the current revision with `docker compose exec backend alembic current`.
 
 ## API
 
@@ -81,29 +84,28 @@ cd backend; pytest
 cd ..\frontend; npm run typecheck; npm run build
 ```
 
-There are no automated tests yet. Do not treat these commands as passed until they have been run in an environment with dependencies installed.
+The backend tests cover API behavior, chunking, and provider response normalization. Run the commands above to check the current worktree.
 
 ## Environment
 
-See `.env.example`. `DATABASE_URL`, `JWT_SECRET`, and `CORS_ORIGINS` are used by the current backend. `GEMINI_API_KEY` and `GEMINI_MODEL` configure grounded Gemini answers. Keep real credentials in ignored local `.env`; never commit them. Never put real credentials in source control.
+See `.env.example`. `DATABASE_URL`, `JWT_SECRET`, and `CORS_ORIGINS` are used by the current backend. Provider keys configure answer generation; Gemini embeddings require `ARC_EMBEDDINGS_ENABLED=true` and `GEMINI_API_KEY`. Keep real credentials in ignored local `.env`; never commit them. Never put real credentials in source control.
 
 ## Known limitations
 
 - The “development retrieval” response is not a real LLM response. It ranks text passages by lexical overlap and returns evidence excerpts.
-- Chunking is a simple character-window split; no embeddings, vector index, hybrid retrieval, reranker, or robust token accounting exists.
+- Chunking uses overlapping character windows. Gemini embeddings and pgvector ranking are opt-in; PostgreSQL full-text ranking is combined with lexical phrase and term-rarity scoring. Reranking and robust token accounting are pending.
 - Registration creates one workspace and assigns the user `owner`; invite/membership workflows and database-level tenant isolation are still pending. Tenant filters exist in the currently implemented reads, but production isolation is unverified.
-- Access and refresh values are signed tokens, but refresh tokens are not separately scoped, rotated, stored, or revoked. The browser currently stores the access token in localStorage.
-- Provider settings, cost accounting, streamed chat, persistent conversations, object storage integration, audit events, and rate limiting are not implemented.
-- SQLAlchemy `create_all` is used at startup pending Alembic migrations. Production deployment is not ready.
+- Refresh tokens are stored and rotated server-side, but the browser keeps the token pair in localStorage; secure HTTP-only cookies are pending.
+- Provider keys are environment-configured; encrypted per-workspace provider settings, reliable cost accounting, streamed chat, object storage integration, audit events, and rate limiting are not implemented.
+- Production deployment is not ready.
 
 ## Roadmap
 
-1. Add schema migrations, auth/session hardening, workspace membership, RLS, and isolation tests.
-2. Add a provider adapter gateway with explicit configuration and a mock adapter.
-3. Move files to private object storage; run idempotent extraction/chunk/embed jobs through ARQ.
-4. Add real embeddings, pgvector plus full-text hybrid retrieval, reranking, and grounded provider generation.
-5. Add persisted conversations, citations, provider settings, and usage dashboards.
-6. Add Prompt Studio, ARC Eval, Agents, and controlled MCP tools after the MVP is verified.
+1. Add auth/session hardening, workspace membership, RLS, and isolation tests.
+2. Move files to private object storage; make extraction and embedding jobs idempotent.
+3. Add reranking, token-aware context budgeting, and citation validation.
+4. Add encrypted provider settings, reliable cost accounting, and streamed chat.
+5. Add Prompt Studio, ARC Eval, Agents, and controlled MCP tools after the MVP is verified.
 
 
 Chat history can be persisted by creating a conversation with POST /api/v1/conversations, passing its conversation_id to /api/v1/chat/completions, and retrieving turns from GET /api/v1/conversations/{id}. Conversations are scoped to the signed-in workspace.

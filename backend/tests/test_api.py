@@ -6,7 +6,7 @@ os.environ["JWT_SECRET"] = "test-secret-with-enough-entropy-for-tests-only"
 
 from fastapi.testclient import TestClient
 
-from app.main import app, chunk_text
+from app.main import app, chunk_text, provider_text
 
 
 def register(client: TestClient, email: str, workspace: str):
@@ -92,3 +92,9 @@ def test_chunking_bounds_chunk_size_and_keeps_overlap():
     assert len(chunks) > 10
     assert all(len(chunk) <= 320 for chunk in chunks)
     assert any(set(chunks[i].split()[-4:]) & set(chunks[i + 1].split()[:4]) for i in range(len(chunks) - 1))
+
+
+def test_provider_response_normalization():
+    assert provider_text("gemini", {"candidates": [{"content": {"parts": [{"text": "grounded"}]}}]}) == "grounded"
+    assert provider_text("anthropic", {"content": [{"type": "text", "text": "answer"}]}) == "answer"
+    assert provider_text("openai", {"choices": [{"message": {"content": "response"}}]}) == "response"
