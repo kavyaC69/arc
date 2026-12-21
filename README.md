@@ -107,3 +107,6 @@ See `.env.example`. `DATABASE_URL`, `JWT_SECRET`, and `CORS_ORIGINS` are used by
 
 
 Chat history can be persisted by creating a conversation with POST /api/v1/conversations, passing its conversation_id to /api/v1/chat/completions, and retrieving turns from GET /api/v1/conversations/{id}. Conversations are scoped to the signed-in workspace.
+
+
+Refresh tokens are now stored as server-side sessions and rotated once at /api/v1/auth/refresh. Reuse of a rotated token is rejected. Logout revokes the presented refresh session. The browser retries an expired access token once and stores the rotated token pair locally; production should move this to secure, HTTP-only cookies before deployment.

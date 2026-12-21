@@ -105,6 +105,15 @@ class Message(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
 
 
+class RefreshSession(Base):
+    __tablename__ = "refresh_sessions"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     async with engine.begin() as conn:
@@ -122,15 +131,28 @@ async def db():
         yield session
 
 
-def token_for(user: User, days: int = 0) -> str:
-    expires = datetime.now(UTC) + (timedelta(days=days) if days else timedelta(minutes=20))
-    return jwt.encode({"sub": user.id, "workspace": user.workspace_id, "exp": expires}, JWT_SECRET, algorithm=ALGORITHM)
+def access_token_for(user: User) -> str:
+    expires = datetime.now(UTC) + timedelta(minutes=20)
+    return jwt.encode({"sub": user.id, "workspace": user.workspace_id, "typ": "access", "exp": expires}, JWT_SECRET, algorithm=ALGORITHM)
+
+
+def refresh_token_for(user: User, session_id: str) -> str:
+    expires = datetime.now(UTC) + timedelta(days=14)
+    return jwt.encode({"sub": user.id, "workspace": user.workspace_id, "typ": "refresh", "jti": session_id, "exp": expires}, JWT_SECRET, algorithm=ALGORITHM)
+
+
+async def auth_tokens(user: User, session: AsyncSession) -> dict[str, str]:
+    await session.flush()
+    session_id = str(uuid.uuid4())
+    session.add(RefreshSession(id=session_id, user_id=user.id, expires_at=datetime.now(UTC) + timedelta(days=14)))
+    await session.flush()
+    return {"access_token": access_token_for(user), "refresh_token": refresh_token_for(user, session_id), "token_type": "bearer"}
 
 
 async def current_user(token: str = Depends(oauth), session: AsyncSession = Depends(db)) -> User:
     try:
         data = jwt.decode(token, JWT_SECRET, algorithms=[ALGORITHM])
-        user = await session.get(User, data.get("sub"))
+        user = await session.get(User, data.get("sub")) if data.get("typ") == "access" else None
     except (JWTError, TypeError):
         user = None
     if user is None:
@@ -187,8 +209,9 @@ async def register(body: Register, session: AsyncSession = Depends(db)):
     await session.flush()
     user = User(email=body.email.lower(), name=body.name.strip(), password=password_hash.hash(body.password), workspace_id=workspace.id)
     session.add(user)
+    tokens = await auth_tokens(user, session)
     await session.commit()
-    return {"access_token": token_for(user), "refresh_token": token_for(user, 14), "token_type": "bearer", "user": {"id": user.id, "email": user.email, "name": user.name, "workspace_id": user.workspace_id, "role": user.role}, "workspace": {"id": workspace.id, "name": workspace.name}}
+    return {**tokens, "user": {"id": user.id, "email": user.email, "name": user.name, "workspace_id": user.workspace_id, "role": user.role}, "workspace": {"id": workspace.id, "name": workspace.name}}
 
 
 @app.post("/api/v1/auth/login")
@@ -196,7 +219,9 @@ async def login(body: Login, session: AsyncSession = Depends(db)):
     user = await session.scalar(select(User).where(User.email == body.email.lower()))
     if not user or not password_hash.verify(body.password, user.password):
         raise HTTPException(401, "Email or password is incorrect")
-    return {"access_token": token_for(user), "refresh_token": token_for(user, 14), "token_type": "bearer", "user": {"id": user.id, "email": user.email, "name": user.name, "workspace_id": user.workspace_id, "role": user.role}}
+    tokens = await auth_tokens(user, session)
+    await session.commit()
+    return {**tokens, "user": {"id": user.id, "email": user.email, "name": user.name, "workspace_id": user.workspace_id, "role": user.role}}
 
 
 @app.get("/api/v1/auth/me")
@@ -204,13 +229,42 @@ async def me(user: User = Depends(current_user)):
     return {"id": user.id, "email": user.email, "name": user.name, "workspace_id": user.workspace_id, "role": user.role}
 
 
+class RefreshRequest(BaseModel):
+    refresh_token: str
+
+
 @app.post("/api/v1/auth/refresh")
-async def refresh(user: User = Depends(current_user)):
-    return {"access_token": token_for(user), "refresh_token": token_for(user, 14), "token_type": "bearer"}
+async def refresh(body: RefreshRequest, session: AsyncSession = Depends(db)):
+    try:
+        claims = jwt.decode(body.refresh_token, JWT_SECRET, algorithms=[ALGORITHM])
+    except JWTError as exc:
+        raise HTTPException(401, "Invalid or expired refresh token") from exc
+    if claims.get("typ") != "refresh" or not claims.get("jti"):
+        raise HTTPException(401, "Invalid or expired refresh token")
+    old_session = await session.get(RefreshSession, claims["jti"])
+    expires_at = old_session.expires_at if old_session and old_session.expires_at.tzinfo else (old_session.expires_at.replace(tzinfo=UTC) if old_session else datetime.min.replace(tzinfo=UTC))
+    if not old_session or old_session.revoked_at or old_session.user_id != claims.get("sub") or expires_at <= datetime.now(UTC):
+        raise HTTPException(401, "Refresh token has been revoked or already used")
+    user = await session.get(User, old_session.user_id)
+    if not user:
+        raise HTTPException(401, "Invalid session")
+    old_session.revoked_at = datetime.now(UTC)
+    tokens = await auth_tokens(user, session)
+    await session.commit()
+    return tokens
 
 
 @app.post("/api/v1/auth/logout")
-async def logout():
+async def logout(body: RefreshRequest, session: AsyncSession = Depends(db)):
+    try:
+        claims = jwt.decode(body.refresh_token, JWT_SECRET, algorithms=[ALGORITHM])
+    except JWTError:
+        return {"status": "signed_out"}
+    if claims.get("typ") == "refresh" and claims.get("jti"):
+        refresh_session = await session.get(RefreshSession, claims["jti"])
+        if refresh_session and refresh_session.user_id == claims.get("sub") and not refresh_session.revoked_at:
+            refresh_session.revoked_at = datetime.now(UTC)
+            await session.commit()
     return {"status": "signed_out"}
 
 

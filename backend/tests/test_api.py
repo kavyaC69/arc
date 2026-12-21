@@ -69,3 +69,18 @@ def test_upload_rejects_unsupported_type_and_health():
         assert response.status_code == 415
         assert client.get("/health/live").json()["status"] == "ok"
         assert client.get("/health/ready").json()["status"] == "ready"
+
+
+def test_refresh_rotation_rejects_replay_and_logout_revokes():
+    with TestClient(app) as client:
+        account = register(client, "sessions@example.com", "Sessions")
+        old_refresh = account["refresh_token"]
+        rotated = client.post("/api/v1/auth/refresh", json={"refresh_token": old_refresh})
+        assert rotated.status_code == 200
+        new_refresh = rotated.json()["refresh_token"]
+        assert new_refresh != old_refresh
+        assert client.post("/api/v1/auth/refresh", json={"refresh_token": old_refresh}).status_code == 401
+        assert client.post("/api/v1/auth/refresh", json={"refresh_token": new_refresh}).status_code == 200
+        assert client.post("/api/v1/auth/logout", json={"refresh_token": new_refresh}).status_code == 200
+        assert client.post("/api/v1/auth/refresh", json={"refresh_token": new_refresh}).status_code == 401
+        assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {old_refresh}"}).status_code == 401
