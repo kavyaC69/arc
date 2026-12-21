@@ -1,25 +1,25 @@
 # ARC architecture
 
-ARC is organized as a modular monolith. FastAPI owns HTTP validation, authentication, workspace filtering, data access, and AI workflow boundaries. Next.js presents authenticated workspace flows. PostgreSQL is the source of truth; Redis and an S3-compatible LocalStack service are provisioned for planned background processing and private file storage.
+ARC is a modular monolith. FastAPI handles authentication, workspace-scoped data access, document processing, retrieval, provider calls, and usage events. Next.js provides the workspace interface. PostgreSQL stores account, knowledge, conversation, prompt, and usage data; Redis powers ARQ and auth rate limits. LocalStack S3 stores original uploads.
 
-The current implemented path is registration/login → workspace-scoped knowledge base → validated upload and extraction → lexical passage lookup → citation excerpt response → usage event. Retrieval is deliberately labeled development mode. The API modules remain in one file while boundaries are proven; split them into auth, knowledge, retrieval, gateway, and usage packages as those modules become real.
+## Current data flow
 
-## Data flow
+1. Registration creates a user, initial workspace, and owner membership. Users may join multiple workspaces, switch active workspace, and receive owner/admin/member permissions. Bearer access tokens or optional HttpOnly cookies and server-side rotating refresh sessions secure requests.
+2. Upload verifies access to a knowledge base, checks extension and size, extracts text, and enqueues an ARQ job in Compose.
+3. Original uploads are stored in private S3-compatible storage. The worker creates overlapping chunks and optional Gemini embeddings. PostgreSQL full-text and lexical retrieval always remain available; pgvector ranking is opt-in.
+4. Chat selects workspace-scoped passages, sends them as untrusted evidence to a configured provider, validates citation labels, persists the conversation, and records provider usage and latency.
+5. Prompt Studio saves workspace-scoped prompt versions and sends test runs through the same provider gateway.
+6. ARC Eval stores workspace-scoped datasets and runs deterministic lexical reference matching against a selected knowledge base.
 
-1. The client submits credentials to the versioned REST API.
-2. The API issues a signed bearer token and associates records with the server-derived workspace ID.
-3. Upload checks workspace ownership of the selected knowledge base, validates extension and size, and extracts PDF or UTF-8 text.
-4. Chat looks up only documents whose workspace and knowledge-base IDs match the authenticated user, ranks passages by term overlap, and returns source excerpts.
+## Infrastructure
+
+- FastAPI and SQLAlchemy async for the API and data access.
+- PostgreSQL 16 with pgvector, Alembic migrations, and forced tenant row-level security through a non-superuser runtime role.
+- Redis 7 for the ARQ queue and per-IP auth limits in Compose.
+- ARQ worker for asynchronous indexing and retry behavior.
+- Next.js App Router and TypeScript for the frontend.
+- Gemini, Anthropic, and OpenAI-compatible HTTP provider integrations.
 
 ## Planned boundaries
 
-- API schemas and dependencies: `backend/app/api/`.
-- Provider adapters and common generation interface: `backend/app/modules/ai_gateway/`.
-- Chunking, embeddings, and retrieval: `backend/app/modules/knowledge/` and `retrieval/`.
-- ARQ jobs: `backend/app/workers/`.
-- Alembic migrations: `backend/migrations/`.
-
-These packages are future organization targets, not implemented modules.
-
-
-Conversation records and their user/assistant messages are persisted with workspace and knowledge-base scoping. Citation JSON is stored on assistant messages. Conversation creation, listing, and detail routes are available under /api/v1/conversations.
+Provider adapters remain in `backend/app/main.py` while their common behavior is proven. Future work can split auth, knowledge, retrieval, gateway, and usage modules into packages. Eval currently measures retrieval only with lexical reference matching; generation scoring and comparisons, Agents, and MCP remain future work. Prompt Studio versioning and private object storage are implemented; provider-key vaulting remains future work.

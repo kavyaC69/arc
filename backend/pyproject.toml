@@ -20,6 +20,7 @@ dependencies = [
   "arq>=0.26,<1",
   "pgvector>=0.3,<1",
   "alembic>=1.13,<2",
+  "boto3>=1.35,<2",
 ]
 
 [project.optional-dependencies]

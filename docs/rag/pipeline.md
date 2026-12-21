@@ -1,11 +1,16 @@
 # Retrieval pipeline
 
-The current implementation has two paths:
+ARC currently supports PDF, TXT, and Markdown uploads. The API checks workspace ownership, extension, size, and extracted text, stores the original in a private S3-compatible bucket, then creates a document record. In Compose it enqueues an ARQ job; the worker chunks normalized text and marks the document ready. Failed jobs are marked failed while ARQ retries them. Processing is idempotent after chunks have been written. The authenticated `/api/v1/documents/{id}/file` route returns the original only to its workspace.
 
-1. In Compose, the API extracts supported PDF, text, and Markdown uploads, stores extracted text in PostgreSQL, and enqueues indexing through Redis/ARQ.
-2. The worker writes normalized overlapping text chunks and marks the document ready. Queue submission failures mark the document failed.
-3. Direct tests use the same idempotent processing function inline.
-4. Chat ranks workspace-scoped chunks by term rarity and an exact-phrase bonus, then returns citations for the retrieved passages.
-5. When configured, Gemini generates an answer from those retrieved passages and is instructed to treat their content as untrusted evidence.
+## Retrieval
 
-Embedding generation, pgvector indexes, PostgreSQL full-text search, rank fusion, asynchronous extraction, object storage, and citation validation are still pending. The current retrieval is lexical and should not be described as vector or hybrid retrieval.
+Queries only consider ready documents in the signed-in user's workspace and selected knowledge base. PostgreSQL full-text search and lexical term rarity/phrase scoring are combined with reciprocal-rank style scores. Gemini embeddings and pgvector cosine ranking can be enabled with `ARC_EMBEDDINGS_ENABLED=true`; this uses the Gemini embedding API during indexing and queries. The HNSW cosine index is installed by Alembic. Without embeddings, chat remains useful with lexical and full-text retrieval.
+
+The top four passages are sent to the configured provider. The prompt marks source text as untrusted, requires answers to rely on evidence, and asks for inline citations. ARC removes citation labels that do not match retrieved passages and adds source labels when a provider omits them. The response includes source excerpts for inspection.
+
+## Current limits
+
+- Embedding generation is opt-in and requires a Gemini key; already indexed documents need a reindex workflow to gain embeddings.
+- Passage chunks do not retain PDF page numbers, so citations identify document and chunk.
+- Token accounting currently uses word counts, not provider-reported token totals.
+- Reranking, query rewriting, threshold tuning, context deduplication, and a dedicated retrieval evaluation set remain future work.
