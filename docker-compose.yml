@@ -40,12 +40,22 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://arc:arc-local@db:5432/arc
       REDIS_URL: redis://redis:6379/0
+      ARQ_ENABLED: "true"
       JWT_SECRET: ${JWT_SECRET:-local-development-secret-change-before-deploy}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
       CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
     ports:
       - "8000:8000"
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+  worker:
+    build: ./backend
+    command: ["arq", "app.worker.WorkerSettings"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://arc:arc-local@db:5432/arc
+      REDIS_URL: redis://redis:6379/0
     depends_on:
       db: { condition: service_healthy }
       redis: { condition: service_healthy }

@@ -2,7 +2,7 @@
 
 ARC is an enterprise intelligence workspace for organizing source material and asking questions with inspectable evidence. Its first vertical slice includes workspace authentication, scoped knowledge collections, PDF/TXT/Markdown upload and extraction, lexical passage retrieval, source inspection, and usage recording.
 
-> **Current status:** early development MVP. The UI and API work locally with a clearly labeled development retrieval mode. It does not yet provide production authentication, vector search, asynchronous ingestion, or provider-generated answers. See [known limitations](#known-limitations).
+> **Current status:** early development MVP. The UI and API work locally with a clearly labeled development retrieval mode. It provides chunked ingestion through an ARQ worker and optional Gemini answers; production authentication and vector search are still pending. See [known limitations](#known-limitations).
 
 ## Implemented
 
@@ -16,7 +16,7 @@ ARC is an enterprise intelligence workspace for organizing source material and a
 
 ## Planned or partial
 
-Anthropic/Gemini/OpenAI-compatible adapters, embeddings and pgvector/FTS hybrid retrieval, ARQ ingestion, refresh token rotation/revocation, workspace membership and role management, PostgreSQL RLS, Alembic migrations, encrypted provider credentials, Redis rate limits, prompt versioning, evaluations, LangGraph agents, MCP, and extended observability are not implemented. Redis and MinIO are provisioned by Compose but not yet used by the application. Upload extraction is currently synchronous and content is held in the database.
+Anthropic/OpenAI-compatible adapters, embeddings and pgvector/FTS hybrid retrieval, refresh-token cookies, workspace membership and role management, PostgreSQL RLS, Alembic migrations, encrypted provider credentials, Redis rate limits, prompt versioning, evaluations, LangGraph agents, MCP, and extended observability are not implemented. Redis powers the ARQ ingestion queue. MinIO is provisioned but not yet used; extracted text and chunks remain in PostgreSQL.
 
 ## Architecture
 
@@ -93,7 +93,7 @@ See `.env.example`. `DATABASE_URL`, `JWT_SECRET`, and `CORS_ORIGINS` are used by
 - Chunking is a simple character-window split; no embeddings, vector index, hybrid retrieval, reranker, or robust token accounting exists.
 - Registration creates one workspace and assigns the user `owner`; invite/membership workflows and database-level tenant isolation are still pending. Tenant filters exist in the currently implemented reads, but production isolation is unverified.
 - Access and refresh values are signed tokens, but refresh tokens are not separately scoped, rotated, stored, or revoked. The browser currently stores the access token in localStorage.
-- Provider settings, cost accounting, streamed chat, persistent conversations, background jobs, document object storage integration, audit events, and rate limiting are not implemented.
+- Provider settings, cost accounting, streamed chat, persistent conversations, object storage integration, audit events, and rate limiting are not implemented.
 - SQLAlchemy `create_all` is used at startup pending Alembic migrations. Production deployment is not ready.
 
 ## Roadmap

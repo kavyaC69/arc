@@ -6,7 +6,7 @@ os.environ["JWT_SECRET"] = "test-secret-with-enough-entropy-for-tests-only"
 
 from fastapi.testclient import TestClient
 
-from app.main import app
+from app.main import app, chunk_text
 
 
 def register(client: TestClient, email: str, workspace: str):
@@ -84,3 +84,11 @@ def test_refresh_rotation_rejects_replay_and_logout_revokes():
         assert client.post("/api/v1/auth/logout", json={"refresh_token": new_refresh}).status_code == 200
         assert client.post("/api/v1/auth/refresh", json={"refresh_token": new_refresh}).status_code == 401
         assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {old_refresh}"}).status_code == 401
+
+
+def test_chunking_bounds_chunk_size_and_keeps_overlap():
+    source = " ".join(f"segment-{i}" for i in range(800))
+    chunks = chunk_text(source, target_chars=320, overlap_chars=40)
+    assert len(chunks) > 10
+    assert all(len(chunk) <= 320 for chunk in chunks)
+    assert any(set(chunks[i].split()[-4:]) & set(chunks[i + 1].split()[:4]) for i in range(len(chunks) - 1))

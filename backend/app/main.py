@@ -72,6 +72,16 @@ class Document(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
 
 
+class DocumentChunk(Base):
+    __tablename__ = "document_chunks"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    workspace_id: Mapped[str] = mapped_column(String(36), index=True)
+    document_id: Mapped[str] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), index=True)
+    ordinal: Mapped[int] = mapped_column(default=0)
+    content: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+
+
 class Usage(Base):
     __tablename__ = "usage_events"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -318,6 +328,47 @@ def extract_text(raw: bytes, filename: str) -> str:
     return raw.decode("utf-8-sig", errors="replace")
 
 
+def chunk_text(content: str, target_chars: int = 1200, overlap_chars: int = 160) -> list[str]:
+    """Build readable, overlapping chunks while preferring paragraph boundaries."""
+    paragraphs = [" ".join(part.split()) for part in content.splitlines() if part.strip()]
+    chunks: list[str] = []
+    current = ""
+    for paragraph in paragraphs:
+        remaining = paragraph
+        while remaining:
+            room = target_chars - len(current) - (1 if current else 0)
+            if room <= 0:
+                chunks.append(current)
+                current = current[-overlap_chars:] if overlap_chars else ""
+                room = target_chars - len(current)
+            if len(remaining) <= room:
+                current = f"{current} {remaining}".strip()
+                remaining = ""
+            else:
+                boundary = remaining.rfind(" ", 0, room)
+                boundary = boundary if boundary > room // 2 else room
+                current = f"{current} {remaining[:boundary]}".strip()
+                remaining = remaining[boundary:].lstrip()
+                chunks.append(current)
+                current = current[-overlap_chars:] if overlap_chars else ""
+    if current:
+        chunks.append(current)
+    return [chunk for chunk in chunks if chunk]
+
+
+async def process_document_job(document_id: str) -> None:
+    async with Session() as session:
+        document = await session.get(Document, document_id)
+        if not document:
+            return
+        existing = await session.scalar(select(func.count(DocumentChunk.id)).where(DocumentChunk.document_id == document.id))
+        if not existing:
+            session.add_all(DocumentChunk(workspace_id=document.workspace_id, document_id=document.id, ordinal=i, content=chunk)
+                            for i, chunk in enumerate(chunk_text(document.content)))
+        document.status = "ready"
+        await session.commit()
+
+
 @app.post("/api/v1/documents", status_code=201)
 async def upload_document(knowledge_base_id: str, file: UploadFile = File(...), user: User = Depends(current_user), session: AsyncSession = Depends(db)):
     kb = await session.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id, KnowledgeBase.workspace_id == user.workspace_id))
@@ -336,9 +387,23 @@ async def upload_document(knowledge_base_id: str, file: UploadFile = File(...), 
         raise HTTPException(422, "Could not extract text from this file") from exc
     if not content:
         raise HTTPException(422, "No readable text was found in this file")
-    item = Document(workspace_id=user.workspace_id, knowledge_base_id=kb.id, filename=name, content=content[:2_000_000], status="ready")
+    item = Document(workspace_id=user.workspace_id, knowledge_base_id=kb.id, filename=name, content=content[:2_000_000], status="processing")
     session.add(item)
     await session.commit()
+    if os.getenv("ARQ_ENABLED", "false").lower() == "true":
+        from arq import create_pool
+        from arq.connections import RedisSettings
+
+        try:
+            pool = await create_pool(RedisSettings.from_dsn(os.getenv("REDIS_URL", "redis://localhost:6379/0")))
+            await pool.enqueue_job("process_document", item.id)
+            await pool.aclose()
+        except Exception as exc:
+            item.status = "failed"
+            await session.commit()
+            raise HTTPException(503, "Document processing queue is unavailable") from exc
+    else:
+        await process_document_job(item.id)
     return {"id": item.id, "filename": item.filename, "knowledge_base_id": kb.id, "status": item.status, "characters": len(item.content)}
 
 
@@ -372,12 +437,22 @@ async def chat(body: ChatRequest, user: User = Depends(current_user), session: A
     docs = (await session.scalars(select(Document).where(Document.knowledge_base_id == kb.id, Document.workspace_id == user.workspace_id, Document.status == "ready"))).all()
     terms = {x.casefold().strip(".,?!:;()[]{}\"'") for x in body.question.split() if len(x) > 2}
     ranked = []
-    for doc in docs:
-        pieces = [doc.content[i:i + 1600] for i in range(0, len(doc.content), 1350)]
-        for index, piece in enumerate(pieces):
-            score = sum(1 for term in terms if term in piece.casefold())
-            if score:
-                ranked.append((score, doc, index, piece))
+    doc_by_id = {doc.id: doc for doc in docs}
+    chunks = (await session.scalars(select(DocumentChunk).where(DocumentChunk.workspace_id == user.workspace_id, DocumentChunk.document_id.in_(doc_by_id)))).all() if doc_by_id else []
+    if not chunks:
+        chunks = [DocumentChunk(workspace_id=d.workspace_id, document_id=d.id, ordinal=i, content=part)
+                  for d in docs for i, part in enumerate(chunk_text(d.content))]
+    document_frequency = {term: sum(term in chunk.content.casefold() for chunk in chunks) for term in terms}
+    for chunk in chunks:
+        doc = doc_by_id.get(chunk.document_id)
+        if not doc:
+            continue
+        folded = chunk.content.casefold()
+        overlap = sum((1 + __import__("math").log((len(chunks) + 1) / (document_frequency[term] + 1))) for term in terms if term in folded)
+        phrase = body.question.casefold().strip()
+        score = overlap + (3 if len(phrase) > 4 and phrase in folded else 0)
+        if score:
+            ranked.append((score, doc, chunk.ordinal, chunk.content))
     ranked.sort(key=lambda x: x[0], reverse=True)
     hits = ranked[:4]
     citations = [{"document_id": doc.id, "filename": doc.filename, "chunk": idx + 1, "excerpt": piece[:320]} for _, doc, idx, piece in hits]

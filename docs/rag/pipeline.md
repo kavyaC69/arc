@@ -1,5 +1,11 @@
 # Retrieval pipeline
 
-The current development path extracts text on upload and divides it into overlapping character windows at query time. It counts question terms in each window and returns up to four matching source excerpts. No match produces an explicit insufficient-context response. The `mock: true` response field and UI development label distinguish this from LLM output.
+The current implementation has two paths:
 
-The production pipeline is planned as asynchronous extraction, token-aware chunking, dimension-validated embeddings, PostgreSQL full-text and pgvector retrieval, reciprocal-rank fusion, context budgeting, provider-backed generation, and citation validation. Uploaded text must remain untrusted evidence; it cannot change system instructions. None of those advanced stages should be described as active until implemented and tested.
+1. In Compose, the API extracts supported PDF, text, and Markdown uploads, stores extracted text in PostgreSQL, and enqueues indexing through Redis/ARQ.
+2. The worker writes normalized overlapping text chunks and marks the document ready. Queue submission failures mark the document failed.
+3. Direct tests use the same idempotent processing function inline.
+4. Chat ranks workspace-scoped chunks by term rarity and an exact-phrase bonus, then returns citations for the retrieved passages.
+5. When configured, Gemini generates an answer from those retrieved passages and is instructed to treat their content as untrusted evidence.
+
+Embedding generation, pgvector indexes, PostgreSQL full-text search, rank fusion, asynchronous extraction, object storage, and citation validation are still pending. The current retrieval is lexical and should not be described as vector or hybrid retrieval.
