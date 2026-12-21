@@ -1,0 +1,282 @@
+from __future__ import annotations
+
+import os
+import uuid
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import OAuth2PasswordBearer
+from jose import JWTError, jwt
+from pwdlib import PasswordHash
+from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import DateTime, ForeignKey, String, Text, func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./arc.db")
+JWT_SECRET = os.getenv("JWT_SECRET", "local-development-secret-change-before-deploy")
+ALGORITHM = "HS256"
+password_hash = PasswordHash.recommended()
+engine = create_async_engine(DATABASE_URL, echo=False)
+Session = async_sessionmaker(engine, expire_on_commit=False)
+oauth = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "./uploads")).resolve()
+MAX_UPLOAD = 12 * 1024 * 1024
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Workspace(Base):
+    __tablename__ = "workspaces"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name: Mapped[str] = mapped_column(String(160))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(120))
+    password: Mapped[str] = mapped_column(String(255))
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), index=True)
+    role: Mapped[str] = mapped_column(String(20), default="owner")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+
+
+class KnowledgeBase(Base):
+    __tablename__ = "knowledge_bases"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    workspace_id: Mapped[str] = mapped_column(String(36), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    description: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+
+
+class Document(Base):
+    __tablename__ = "documents"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    workspace_id: Mapped[str] = mapped_column(String(36), index=True)
+    knowledge_base_id: Mapped[str] = mapped_column(ForeignKey("knowledge_bases.id", ondelete="CASCADE"), index=True)
+    filename: Mapped[str] = mapped_column(String(255))
+    status: Mapped[str] = mapped_column(String(32), default="processing")
+    content: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+
+
+class Usage(Base):
+    __tablename__ = "usage_events"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    workspace_id: Mapped[str] = mapped_column(String(36), index=True)
+    operation: Mapped[str] = mapped_column(String(40))
+    model: Mapped[str] = mapped_column(String(80))
+    input_tokens: Mapped[int] = mapped_column(default=0)
+    output_tokens: Mapped[int] = mapped_column(default=0)
+    latency_ms: Mapped[int] = mapped_column(default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield
+    await engine.dispose()
+
+
+app = FastAPI(title="ARC — Adaptive Reasoning Core", version="0.1.0", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:3000").split(","), allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+
+async def db():
+    async with Session() as session:
+        yield session
+
+
+def token_for(user: User, days: int = 0) -> str:
+    expires = datetime.now(UTC) + (timedelta(days=days) if days else timedelta(minutes=20))
+    return jwt.encode({"sub": user.id, "workspace": user.workspace_id, "exp": expires}, JWT_SECRET, algorithm=ALGORITHM)
+
+
+async def current_user(token: str = Depends(oauth), session: AsyncSession = Depends(db)) -> User:
+    try:
+        data = jwt.decode(token, JWT_SECRET, algorithms=[ALGORITHM])
+        user = await session.get(User, data.get("sub"))
+    except (JWTError, TypeError):
+        user = None
+    if user is None:
+        raise HTTPException(401, "Invalid or expired session", headers={"WWW-Authenticate": "Bearer"})
+    return user
+
+
+class Register(BaseModel):
+    email: EmailStr
+    name: str = Field(min_length=1, max_length=120)
+    password: str = Field(min_length=10, max_length=128)
+    workspace_name: str = Field(min_length=1, max_length=160)
+
+
+class Login(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class KBCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=2000)
+
+
+class ChatRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=12000)
+    knowledge_base_id: str
+    model: str = "demo-grounded"
+
+
+@app.get("/health/live")
+async def live():
+    return {"status": "ok", "service": "arc-api"}
+
+
+@app.get("/health/ready")
+async def ready(session: AsyncSession = Depends(db)):
+    await session.execute(select(1))
+    return {"status": "ready", "database": "connected"}
+
+
+@app.post("/api/v1/auth/register", status_code=201)
+async def register(body: Register, session: AsyncSession = Depends(db)):
+    if await session.scalar(select(User.id).where(User.email == body.email.lower())):
+        raise HTTPException(409, "Email is already registered")
+    workspace = Workspace(name=body.workspace_name.strip())
+    session.add(workspace)
+    await session.flush()
+    user = User(email=body.email.lower(), name=body.name.strip(), password=password_hash.hash(body.password), workspace_id=workspace.id)
+    session.add(user)
+    await session.commit()
+    return {"access_token": token_for(user), "refresh_token": token_for(user, 14), "token_type": "bearer", "user": {"id": user.id, "email": user.email, "name": user.name, "workspace_id": user.workspace_id, "role": user.role}, "workspace": {"id": workspace.id, "name": workspace.name}}
+
+
+@app.post("/api/v1/auth/login")
+async def login(body: Login, session: AsyncSession = Depends(db)):
+    user = await session.scalar(select(User).where(User.email == body.email.lower()))
+    if not user or not password_hash.verify(body.password, user.password):
+        raise HTTPException(401, "Email or password is incorrect")
+    return {"access_token": token_for(user), "refresh_token": token_for(user, 14), "token_type": "bearer", "user": {"id": user.id, "email": user.email, "name": user.name, "workspace_id": user.workspace_id, "role": user.role}}
+
+
+@app.get("/api/v1/auth/me")
+async def me(user: User = Depends(current_user)):
+    return {"id": user.id, "email": user.email, "name": user.name, "workspace_id": user.workspace_id, "role": user.role}
+
+
+@app.post("/api/v1/auth/refresh")
+async def refresh(user: User = Depends(current_user)):
+    return {"access_token": token_for(user), "refresh_token": token_for(user, 14), "token_type": "bearer"}
+
+
+@app.post("/api/v1/auth/logout")
+async def logout():
+    return {"status": "signed_out"}
+
+
+@app.get("/api/v1/knowledge-bases")
+async def list_kbs(user: User = Depends(current_user), session: AsyncSession = Depends(db)):
+    rows = (await session.scalars(select(KnowledgeBase).where(KnowledgeBase.workspace_id == user.workspace_id).order_by(KnowledgeBase.created_at.desc()))).all()
+    return [{"id": x.id, "name": x.name, "description": x.description, "created_at": x.created_at, "document_count": await session.scalar(select(func.count(Document.id)).where(Document.knowledge_base_id == x.id))} for x in rows]
+
+
+@app.post("/api/v1/knowledge-bases", status_code=201)
+async def create_kb(body: KBCreate, user: User = Depends(current_user), session: AsyncSession = Depends(db)):
+    item = KnowledgeBase(workspace_id=user.workspace_id, name=body.name.strip(), description=body.description.strip())
+    session.add(item)
+    await session.commit()
+    return {"id": item.id, "name": item.name, "description": item.description, "created_at": item.created_at, "document_count": 0}
+
+
+def extract_text(raw: bytes, filename: str) -> str:
+    if filename.lower().endswith(".pdf"):
+        from io import BytesIO
+
+        from pypdf import PdfReader
+        return "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(raw)).pages)
+    return raw.decode("utf-8-sig", errors="replace")
+
+
+@app.post("/api/v1/documents", status_code=201)
+async def upload_document(knowledge_base_id: str, file: UploadFile = File(...), user: User = Depends(current_user), session: AsyncSession = Depends(db)):
+    kb = await session.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id, KnowledgeBase.workspace_id == user.workspace_id))
+    if not kb:
+        raise HTTPException(404, "Knowledge base not found")
+    name = Path(file.filename or "document.txt").name
+    ext = Path(name).suffix.lower()
+    if ext not in {".pdf", ".txt", ".md"}:
+        raise HTTPException(415, "Upload a PDF, TXT, or Markdown file")
+    raw = await file.read(MAX_UPLOAD + 1)
+    if len(raw) > MAX_UPLOAD:
+        raise HTTPException(413, "File exceeds the 12 MB limit")
+    try:
+        content = extract_text(raw, name).strip()
+    except Exception as exc:
+        raise HTTPException(422, "Could not extract text from this file") from exc
+    if not content:
+        raise HTTPException(422, "No readable text was found in this file")
+    item = Document(workspace_id=user.workspace_id, knowledge_base_id=kb.id, filename=name, content=content[:2_000_000], status="ready")
+    session.add(item)
+    await session.commit()
+    return {"id": item.id, "filename": item.filename, "knowledge_base_id": kb.id, "status": item.status, "characters": len(item.content)}
+
+
+@app.get("/api/v1/documents")
+async def documents(knowledge_base_id: str | None = None, user: User = Depends(current_user), session: AsyncSession = Depends(db)):
+    query = select(Document).where(Document.workspace_id == user.workspace_id)
+    if knowledge_base_id:
+        query = query.where(Document.knowledge_base_id == knowledge_base_id)
+    rows = (await session.scalars(query.order_by(Document.created_at.desc()))).all()
+    return [{"id": x.id, "filename": x.filename, "knowledge_base_id": x.knowledge_base_id, "status": x.status, "created_at": x.created_at} for x in rows]
+
+
+@app.get("/api/v1/documents/{document_id}")
+async def document_detail(document_id: str, user: User = Depends(current_user), session: AsyncSession = Depends(db)):
+    item = await session.scalar(select(Document).where(Document.id == document_id, Document.workspace_id == user.workspace_id))
+    if not item:
+        raise HTTPException(404, "Document not found")
+    return {"id": item.id, "filename": item.filename, "status": item.status, "content": item.content}
+
+
+@app.post("/api/v1/chat/completions")
+async def chat(body: ChatRequest, user: User = Depends(current_user), session: AsyncSession = Depends(db)):
+    kb = await session.scalar(select(KnowledgeBase).where(KnowledgeBase.id == body.knowledge_base_id, KnowledgeBase.workspace_id == user.workspace_id))
+    if not kb:
+        raise HTTPException(404, "Knowledge base not found")
+    docs = (await session.scalars(select(Document).where(Document.knowledge_base_id == kb.id, Document.workspace_id == user.workspace_id, Document.status == "ready"))).all()
+    terms = {x.casefold().strip(".,?!:;()[]{}\"'") for x in body.question.split() if len(x) > 2}
+    ranked = []
+    for doc in docs:
+        pieces = [doc.content[i:i + 1600] for i in range(0, len(doc.content), 1350)]
+        for index, piece in enumerate(pieces):
+            score = sum(1 for term in terms if term in piece.casefold())
+            if score:
+                ranked.append((score, doc, index, piece))
+    ranked.sort(key=lambda x: x[0], reverse=True)
+    hits = ranked[:4]
+    if hits:
+        excerpt = "\n\n".join(f"[{doc.filename} · section {idx + 1}] {piece[:900]}" for _, doc, idx, piece in hits)
+        answer = f"I found relevant material in {len({h[1].id for h in hits})} source document(s). Here are the matching passages:\n\n{excerpt}\n\nThis is a development-mode retrieval response. Configure an LLM provider to generate a synthesized answer."
+        citations = [{"document_id": doc.id, "filename": doc.filename, "chunk": idx + 1, "excerpt": piece[:320]} for _, doc, idx, piece in hits]
+    else:
+        answer = "I couldn’t find supporting material for that question in this knowledge base. Add a relevant document or ask about a topic covered by the indexed sources."
+        citations = []
+    session.add(Usage(workspace_id=user.workspace_id, operation="rag_chat", model="development-retrieval", input_tokens=len(body.question.split()), output_tokens=len(answer.split()), latency_ms=0))
+    await session.commit()
+    return {"answer": answer, "citations": citations, "provider": "development retrieval", "mock": True, "grounded": bool(hits)}
+
+
+@app.get("/api/v1/usage")
+async def usage(user: User = Depends(current_user), session: AsyncSession = Depends(db)):
+    rows = (await session.scalars(select(Usage).where(Usage.workspace_id == user.workspace_id).order_by(Usage.created_at.desc()).limit(100))).all()
+    return {"requests": len(rows), "input_tokens": sum(x.input_tokens for x in rows), "output_tokens": sum(x.output_tokens for x in rows), "events": [{"operation": x.operation, "model": x.model, "input_tokens": x.input_tokens, "output_tokens": x.output_tokens, "latency_ms": x.latency_ms, "created_at": x.created_at} for x in rows]}
