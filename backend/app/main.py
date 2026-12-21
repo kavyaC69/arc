@@ -84,6 +84,27 @@ class Usage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
 
 
+class Conversation(Base):
+    __tablename__ = "conversations"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    workspace_id: Mapped[str] = mapped_column(String(36), index=True)
+    knowledge_base_id: Mapped[str] = mapped_column(ForeignKey("knowledge_bases.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(200), default="New conversation")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+
+
+class Message(Base):
+    __tablename__ = "messages"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    workspace_id: Mapped[str] = mapped_column(String(36), index=True)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), index=True)
+    role: Mapped[str] = mapped_column(String(20))
+    content: Mapped[str] = mapped_column(Text)
+    citations: Mapped[str] = mapped_column(Text, default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     async with engine.begin() as conn:
@@ -138,6 +159,12 @@ class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=12000)
     knowledge_base_id: str
     model: str = "demo-grounded"
+    conversation_id: str | None = None
+
+
+class ConversationCreate(BaseModel):
+    knowledge_base_id: str
+    title: str = Field(default="New conversation", min_length=1, max_length=200)
 
 
 @app.get("/health/live")
@@ -201,6 +228,33 @@ async def create_kb(body: KBCreate, user: User = Depends(current_user), session:
     return {"id": item.id, "name": item.name, "description": item.description, "created_at": item.created_at, "document_count": 0}
 
 
+@app.post("/api/v1/conversations", status_code=201)
+async def create_conversation(body: ConversationCreate, user: User = Depends(current_user), session: AsyncSession = Depends(db)):
+    kb = await session.scalar(select(KnowledgeBase).where(KnowledgeBase.id == body.knowledge_base_id, KnowledgeBase.workspace_id == user.workspace_id))
+    if not kb:
+        raise HTTPException(404, "Knowledge base not found")
+    conversation = Conversation(workspace_id=user.workspace_id, knowledge_base_id=kb.id, title=body.title.strip())
+    session.add(conversation)
+    await session.commit()
+    return {"id": conversation.id, "knowledge_base_id": kb.id, "title": conversation.title, "created_at": conversation.created_at}
+
+
+@app.get("/api/v1/conversations")
+async def list_conversations(user: User = Depends(current_user), session: AsyncSession = Depends(db)):
+    rows = (await session.scalars(select(Conversation).where(Conversation.workspace_id == user.workspace_id).order_by(Conversation.updated_at.desc()))).all()
+    return [{"id": c.id, "knowledge_base_id": c.knowledge_base_id, "title": c.title, "created_at": c.created_at, "updated_at": c.updated_at} for c in rows]
+
+
+@app.get("/api/v1/conversations/{conversation_id}")
+async def get_conversation(conversation_id: str, user: User = Depends(current_user), session: AsyncSession = Depends(db)):
+    conversation = await session.scalar(select(Conversation).where(Conversation.id == conversation_id, Conversation.workspace_id == user.workspace_id))
+    if not conversation:
+        raise HTTPException(404, "Conversation not found")
+    messages = (await session.scalars(select(Message).where(Message.conversation_id == conversation.id, Message.workspace_id == user.workspace_id).order_by(Message.created_at))).all()
+    return {"id": conversation.id, "knowledge_base_id": conversation.knowledge_base_id, "title": conversation.title,
+            "messages": [{"id": m.id, "role": m.role, "content": m.content, "citations": m.citations, "created_at": m.created_at} for m in messages]}
+
+
 def extract_text(raw: bytes, filename: str) -> str:
     if filename.lower().endswith(".pdf"):
         from io import BytesIO
@@ -256,6 +310,11 @@ async def chat(body: ChatRequest, user: User = Depends(current_user), session: A
     kb = await session.scalar(select(KnowledgeBase).where(KnowledgeBase.id == body.knowledge_base_id, KnowledgeBase.workspace_id == user.workspace_id))
     if not kb:
         raise HTTPException(404, "Knowledge base not found")
+    conversation = None
+    if body.conversation_id:
+        conversation = await session.scalar(select(Conversation).where(Conversation.id == body.conversation_id, Conversation.workspace_id == user.workspace_id, Conversation.knowledge_base_id == kb.id))
+        if not conversation:
+            raise HTTPException(404, "Conversation not found")
     docs = (await session.scalars(select(Document).where(Document.knowledge_base_id == kb.id, Document.workspace_id == user.workspace_id, Document.status == "ready"))).all()
     terms = {x.casefold().strip(".,?!:;()[]{}\"'") for x in body.question.split() if len(x) > 2}
     ranked = []
@@ -305,6 +364,9 @@ async def chat(body: ChatRequest, user: User = Depends(current_user), session: A
         answer = "I couldn’t find supporting material for that question in this knowledge base. Add a relevant document or ask about a topic covered by the indexed sources."
         citations = []
         latency_ms = 0
+    if conversation:
+        session.add_all([Message(workspace_id=user.workspace_id, conversation_id=conversation.id, role="user", content=body.question), Message(workspace_id=user.workspace_id, conversation_id=conversation.id, role="assistant", content=answer, citations=__import__("json").dumps(citations))])
+        conversation.updated_at = datetime.now(UTC)
     session.add(Usage(workspace_id=user.workspace_id, operation="rag_chat", model=model_name, input_tokens=len(body.question.split()), output_tokens=len(answer.split()), latency_ms=latency_ms))
     await session.commit()
     return {"answer": answer, "citations": citations, "provider": provider, "mock": provider != "Gemini", "grounded": bool(hits)}

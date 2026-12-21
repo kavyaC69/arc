@@ -20,3 +20,6 @@ The current implemented path is registration/login → workspace-scoped knowledg
 - Alembic migrations: `backend/migrations/`.
 
 These packages are future organization targets, not implemented modules.
+
+
+Conversation records and their user/assistant messages are persisted with workspace and knowledge-base scoping. Citation JSON is stored on assistant messages. Conversation creation, listing, and detail routes are available under /api/v1/conversations.

@@ -104,3 +104,6 @@ See `.env.example`. `DATABASE_URL`, `JWT_SECRET`, and `CORS_ORIGINS` are used by
 4. Add real embeddings, pgvector plus full-text hybrid retrieval, reranking, and grounded provider generation.
 5. Add persisted conversations, citations, provider settings, and usage dashboards.
 6. Add Prompt Studio, ARC Eval, Agents, and controlled MCP tools after the MVP is verified.
+
+
+Chat history can be persisted by creating a conversation with POST /api/v1/conversations, passing its conversation_id to /api/v1/chat/completions, and retrieving turns from GET /api/v1/conversations/{id}. Conversations are scoped to the signed-in workspace.

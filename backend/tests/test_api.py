@@ -44,14 +44,18 @@ def test_upload_retrieval_citations_and_usage():
         account = register(client, "rag@example.com", "Research")
         headers = {"Authorization": f"Bearer {account['access_token']}"}
         kb = client.post("/api/v1/knowledge-bases", headers=headers, json={"name": "Notes"}).json()
+        conversation = client.post("/api/v1/conversations", headers=headers, json={"knowledge_base_id": kb["id"], "title": "Climate question"}).json()
         upload = client.post(f"/api/v1/documents?knowledge_base_id={kb['id']}", headers=headers,
                              files={"file": ("climate.txt", b"The project target is 2030 and the data source is the annual climate report.", "text/plain")})
         assert upload.status_code == 201
         answer = client.post("/api/v1/chat/completions", headers=headers,
-                             json={"question": "What is the project target?", "knowledge_base_id": kb["id"]})
+                             json={"question": "What is the project target?", "knowledge_base_id": kb["id"], "conversation_id": conversation["id"]})
         assert answer.status_code == 200
         assert answer.json()["mock"] is True
         assert answer.json()["citations"][0]["filename"] == "climate.txt"
+        history = client.get(f"/api/v1/conversations/{conversation['id']}", headers=headers).json()
+        assert [message["role"] for message in history["messages"]] == ["user", "assistant"]
+        assert client.get("/api/v1/conversations", headers=headers).json()[0]["title"] == "Climate question"
         assert client.get("/api/v1/usage", headers=headers).json()["requests"] == 1
 
 
