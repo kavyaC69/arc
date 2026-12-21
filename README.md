@@ -9,7 +9,7 @@ ARC is an enterprise intelligence workspace for organizing source material and a
 - Email/password registration and login with Argon2 password hashing and signed bearer tokens.
 - One owner workspace created at registration; current API queries scope data by the authenticated workspace.
 - Knowledge-base create/list, upload validation, text extraction for PDF/TXT/Markdown, and document status.
-- Development retrieval over extracted document passages, grounded excerpt response, citations, and source inspection.
+- Development retrieval over extracted document passages, grounded excerpt response, citations, and source inspection.\n- Optional Gemini grounded answer generation when `GEMINI_API_KEY` is set in local `.env`.
 - Workspace usage records, dashboard counters, provider-independent UI framing, and live/readiness endpoints.
 - Next.js responsive workspace interface with Overview, Knowledge, AI Chat, and Usage screens.
 - Docker Compose configuration for PostgreSQL 16 with pgvector, Redis, LocalStack S3, backend, and frontend.
@@ -85,7 +85,7 @@ There are no automated tests yet. Do not treat these commands as passed until th
 
 ## Environment
 
-See `.env.example`. `DATABASE_URL`, `JWT_SECRET`, and `CORS_ORIGINS` are used by the current backend. Provider key entries are placeholders only and are not yet consumed. Never put real credentials in source control.
+See `.env.example`. `DATABASE_URL`, `JWT_SECRET`, and `CORS_ORIGINS` are used by the current backend. `GEMINI_API_KEY` and `GEMINI_MODEL` configure grounded Gemini answers. Keep real credentials in ignored local `.env`; never commit them. Never put real credentials in source control.
 
 ## Known limitations
 
